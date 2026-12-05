@@ -10,7 +10,7 @@ Install a recent stable Rust toolchain with Cargo. In the project directory, cre
 cp .env.example .env
 ```
 
-Set `TTS_API_KEY` in `.env` to your DeepSeek API key. The tool reads `.env` from the current working directory. An existing `TTS_API_KEY` environment variable takes precedence.
+Set `TTS_API_KEY` in `.env` for DeepSeek TTS and `LLM_API_KEY` for DeepSeek narration polishing. The tool reads `.env` from the current working directory. Existing environment variables take precedence. When using `--no-polish`, only `TTS_API_KEY` is required.
 
 ## Usage
 
@@ -56,17 +56,31 @@ Use `## ` at the start of a line to open a section. Other heading levels and hea
 
 Filenames use the form `<number>_<title>.wav`, starting at 1. The sample script generates `1_开头.wav`, `2_引言.wav`, and `3_结语.wav`. A script with 10 sections starts at `01`. Unicode titles are preserved. Filename punctuation reserved by common filesystems and control characters become underscores. Trailing spaces and periods are removed, and the filename is limited to 255 UTF-8 bytes. If the resulting title is empty, the filename uses `section`.
 
+## Narration polishing
+
+By default, the tool sends each section title and body to `deepseek-flash` through the DeepSeek chat API before synthesizing that section. The prompt asks the model to infer terms and phrases from context and to use the source language's punctuation conventions. The model can edit supported pause punctuation and line breaks, including replacing a line break with an ordinary space when joining words on adjacent lines. The validator preserves all other characters and protects punctuation inside numbers and ASCII words. If an edit fails validation, the tool warns and uses that section's original text. An LLM request or response error aborts the run and discards staged audio. The input file is read-only.
+
+If the model inserts spaces between a Han character and an adjacent ASCII letter or digit, the tool can remove those extra spaces and validate the edit again. This preserves punctuation improvements while keeping the original spacing.
+
+Polishing diagnostics go to standard error. A rejected edit produces one block with the section number and title, the reason, and both the full original narration and the rejected edit. Newlines and tabs appear as `\n` and `\t` so whitespace changes are visible. The warning gives UTF-8 byte offsets for the first mismatch when available. DeepSeek errors identify the model and report the HTTP status, completion failure, or JSON parse location when available. Diagnostics omit API credentials and raw HTTP bodies.
+
+Use `--no-polish` to synthesize the original narration directly.
+
+```sh
+cargo run --locked -- --input data/input/script.md --output data/output --no-polish
+```
+
 ## Synthesis
 
-The tool sends one request per section with the `stella` voice and streams the audio to disk. Up to four requests run concurrently by default. Set `--concurrency COUNT` to change the limit, or use `--concurrency 1` to process sections sequentially. If DeepSeek returns HTTP 429, reduce concurrency to account for other requests using the same account.
+The tool sends one synthesis request per section with the `stella` voice and streams the audio to disk. Each section starts synthesis as soon as its own polish and validation complete. Up to four sections are active at once by default, with each section using one slot for both stages. Set `--concurrency COUNT` to change the limit, or use `--concurrency 1` to process sections sequentially. If DeepSeek returns HTTP 429, reduce concurrency to account for other requests using the same account.
 
-DeepSeek automatically detects the language. Each section is limited to 10,000 billed characters and 64 KiB of JSON. The tool checks all sections before sending requests. Split text across additional `##` sections if it exceeds a limit. [DeepSeek TTS guide](https://api-docs.deepseek.com/zh-cn/guides/tts/)
+DeepSeek automatically detects the language. Each section is limited to 10,000 billed characters and 64 KiB of JSON. The tool checks each section's text before synthesis. With `--no-polish`, it checks every section before sending any synthesis requests. Split text across additional `##` sections if it exceeds a limit. [DeepSeek TTS guide](https://api-docs.deepseek.com/zh-cn/guides/tts/)
 
 WAV files are staged in the output directory and published in script order after every section has been synthesized. An API or stream failure cleans up staged files. DeepSeek may still bill for completed requests if another section fails.
 
 ## Development
 
-`src/script.rs` parses the script into ordered `SpeechSegment` values. `src/tts.rs` defines the provider interface and DeepSeek adapter. `src/output.rs` handles filenames and file publication.
+`src/script.rs` parses the script into ordered `SpeechSegment` values. `src/polish.rs` defines the LLM provider interface and validates punctuation and line break edits. `src/polish/deepseek.rs` adapts the DeepSeek chat API. `src/tts.rs` defines the speech provider interface and DeepSeek speech adapter. `src/output.rs` handles filenames and file publication.
 
 ```sh
 cargo fmt --check

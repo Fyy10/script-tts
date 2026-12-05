@@ -10,7 +10,11 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{fs::File, io::AsyncWriteExt};
 
-use crate::{script::SpeechSegment, tts::TtsProvider};
+use crate::{
+    polish::{Polisher, polish_section},
+    script::SpeechSegment,
+    tts::TtsProvider,
+};
 
 pub fn check_directory(directory: &Path) -> Result<()> {
     match fs::metadata(directory) {
@@ -43,10 +47,17 @@ fn ensure_only_entry(directory: &Path, allowed: Option<&OsStr>) -> Result<()> {
 
 pub async fn render(
     directory: &Path,
-    segments: &[SpeechSegment],
+    segments: Vec<SpeechSegment>,
     provider: &impl TtsProvider,
+    polisher: Option<&impl Polisher>,
     concurrency: NonZeroUsize,
 ) -> Result<()> {
+    if polisher.is_none() {
+        for segment in &segments {
+            validate_section(provider, segment)?;
+        }
+    }
+
     fs::create_dir_all(directory)
         .with_context(|| format!("Cannot create output directory {}", directory.display()))?;
     let staging = tempfile::Builder::new()
@@ -57,34 +68,42 @@ pub async fn render(
 
     let width = segments.len().to_string().len();
     let staging_path = staging.path();
-    let mut staged: Vec<_> = stream::iter(segments.iter().enumerate())
-        .map(|(index, segment)| async move {
+    let mut staged: Vec<_> = stream::iter(segments.into_iter().enumerate())
+        .map(|(index, mut segment)| async move {
+            if let Some(polisher) = polisher {
+                polish_section(&mut segment, index + 1, polisher).await?;
+                validate_section(provider, &segment)?;
+            }
             let (file, path) = NamedTempFile::new_in(staging_path)
                 .context("Cannot create a temporary WAV file")?
                 .into_parts();
             let mut file = File::from_std(file);
             provider
-                .synthesize_wav(segment, &mut file)
+                .synthesize_wav(&segment, &mut file)
                 .await
                 .with_context(|| format!("Cannot synthesize section {:?}", segment.title))?;
             file.flush()
                 .await
                 .context("Cannot flush a temporary WAV file")?;
-            Ok::<_, anyhow::Error>((index, path))
+            let name = wav_filename(index + 1, width, &segment.title);
+            Ok::<_, anyhow::Error>((index, path, name))
         })
         .buffer_unordered(concurrency.get())
         .try_collect()
         .await?;
-    staged.sort_unstable_by_key(|(index, _)| *index);
+    staged.sort_unstable_by_key(|(index, _, _)| *index);
 
     ensure_only_entry(directory, staging.path().file_name())?;
     publish(
         directory,
-        staged.into_iter().map(|(index, path)| {
-            let name = wav_filename(index + 1, width, &segments[index].title);
-            (path, name)
-        }),
+        staged.into_iter().map(|(_, path, name)| (path, name)),
     )
+}
+
+fn validate_section(provider: &impl TtsProvider, segment: &SpeechSegment) -> Result<()> {
+    provider
+        .validate(segment)
+        .with_context(|| format!("Invalid text in section {:?}", segment.title))
 }
 
 fn publish(
@@ -144,6 +163,14 @@ mod tests {
     }
 
     struct MockProvider;
+    struct FailingPolisher;
+
+    impl Polisher for FailingPolisher {
+        async fn polish(&self, title: &str, text: &str) -> Result<String> {
+            ensure!(title != "Fail", "Mock polishing failed");
+            Ok(text.to_owned())
+        }
+    }
 
     impl TtsProvider for MockProvider {
         fn validate(&self, _segment: &SpeechSegment) -> Result<()> {
@@ -170,17 +197,21 @@ mod tests {
         runtime()
             .block_on(render(
                 &destination,
-                &segments,
+                segments,
                 &MockProvider,
+                None::<&FailingPolisher>,
                 NonZeroUsize::new(1).unwrap(),
             ))
             .unwrap();
 
-        for (index, title) in ["开头", "引言", "结语"].iter().enumerate() {
+        for (index, (title, text)) in [("开头", "First."), ("引言", "Second."), ("结语", "Third.")]
+            .into_iter()
+            .enumerate()
+        {
             let filename = format!("{}_{title}.wav", index + 1);
             assert_eq!(
                 fs::read_to_string(destination.join(filename)).unwrap(),
-                segments[index].text
+                text
             );
         }
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 3);
@@ -196,13 +227,98 @@ mod tests {
             runtime()
                 .block_on(render(
                     destination.path(),
-                    &segments,
+                    segments,
                     &MockProvider,
+                    None::<&FailingPolisher>,
                     NonZeroUsize::new(2).unwrap(),
                 ))
                 .is_err()
         );
         check_directory(destination.path()).unwrap();
+    }
+
+    #[test]
+    fn removes_staged_audio_if_polishing_a_later_section_fails() {
+        let destination = tempfile::tempdir().unwrap();
+        let segments = crate::script::parse("## First\nText\n## Fail\nMore text").unwrap();
+        let error = runtime()
+            .block_on(render(
+                destination.path(),
+                segments,
+                &MockProvider,
+                Some(&FailingPolisher),
+                NonZeroUsize::new(1).unwrap(),
+            ))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Mock polishing failed"));
+        check_directory(destination.path()).unwrap();
+    }
+
+    #[test]
+    fn starts_synthesis_while_another_section_is_still_polishing() {
+        #[derive(Default)]
+        struct CoordinatedProviders {
+            second_polish_started: Notify,
+            first_synthesis_started: Notify,
+        }
+
+        impl Polisher for CoordinatedProviders {
+            async fn polish(&self, title: &str, text: &str) -> Result<String> {
+                if title == "First" {
+                    self.second_polish_started.notified().await;
+                } else {
+                    self.second_polish_started.notify_one();
+                    self.first_synthesis_started.notified().await;
+                }
+                Ok(format!("{text}."))
+            }
+        }
+
+        impl TtsProvider for CoordinatedProviders {
+            fn validate(&self, segment: &SpeechSegment) -> Result<()> {
+                ensure!(segment.text.ends_with('.'), "Expected polished text");
+                Ok(())
+            }
+
+            async fn synthesize_wav(
+                &self,
+                segment: &SpeechSegment,
+                output: &mut (dyn AsyncWrite + Unpin),
+            ) -> Result<()> {
+                if segment.title == "First" {
+                    self.first_synthesis_started.notify_one();
+                }
+                output.write_all(segment.text.as_bytes()).await?;
+                Ok(())
+            }
+        }
+
+        let destination = tempfile::tempdir().unwrap();
+        let segments = crate::script::parse("## First\nOne\n## Second\nTwo").unwrap();
+        let providers = CoordinatedProviders::default();
+        runtime().block_on(async {
+            timeout(
+                Duration::from_secs(5),
+                render(
+                    destination.path(),
+                    segments,
+                    &providers,
+                    Some(&providers),
+                    NonZeroUsize::new(2).unwrap(),
+                ),
+            )
+            .await
+            .expect("Polishing and synthesis did not overlap")
+            .unwrap();
+        });
+        assert_eq!(
+            fs::read_to_string(destination.path().join("1_First.wav")).unwrap(),
+            "One."
+        );
+        assert_eq!(
+            fs::read_to_string(destination.path().join("2_Second.wav")).unwrap(),
+            "Two."
+        );
     }
 
     #[test]
@@ -254,8 +370,9 @@ mod tests {
                 Duration::from_secs(5),
                 render(
                     destination.path(),
-                    &segments,
+                    segments,
                     &CoordinatedProvider::default(),
+                    None::<&FailingPolisher>,
                     NonZeroUsize::new(2).unwrap(),
                 ),
             )
@@ -263,11 +380,14 @@ mod tests {
             .expect("Synthesis did not refill the available slot")
             .unwrap();
         });
-        for (index, segment) in segments.iter().enumerate() {
-            let name = format!("{}_{}.wav", index + 1, segment.title);
+        for (index, (title, text)) in [("First", "One"), ("Second", "Two"), ("Third", "Three")]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("{}_{title}.wav", index + 1);
             assert_eq!(
                 fs::read_to_string(destination.path().join(name)).unwrap(),
-                segment.text,
+                text,
             );
         }
     }

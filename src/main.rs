@@ -1,4 +1,5 @@
 mod output;
+mod polish;
 mod script;
 mod tts;
 
@@ -7,7 +8,7 @@ use std::{env, fs, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 
-use crate::tts::{DeepSeek, TtsProvider};
+use crate::tts::DeepSeek;
 
 #[derive(Parser)]
 #[command(
@@ -23,9 +24,13 @@ struct Args {
     #[arg(short, long, value_name = "DIRECTORY")]
     output: PathBuf,
 
-    /// Maximum number of simultaneous synthesis requests.
+    /// Maximum number of sections being polished or synthesized at once.
     #[arg(long, default_value = "4", value_name = "COUNT")]
     concurrency: NonZeroUsize,
+
+    /// Skip LLM punctuation and line break editing.
+    #[arg(long)]
+    no_polish: bool,
 }
 
 fn main() -> ExitCode {
@@ -57,30 +62,41 @@ async fn run(args: Args) -> Result<()> {
         .with_context(|| format!("Cannot read {} as UTF-8", input.display()))?;
     output::check_directory(&args.output)?;
     let segments = script::parse(&markdown)?;
+    let section_count = segments.len();
 
-    let provider = DeepSeek::new(api_key()?)?;
-    for segment in &segments {
-        provider
-            .validate(segment)
-            .with_context(|| format!("Invalid text in section {:?}", segment.title))?;
-    }
-    output::render(&args.output, &segments, &provider, args.concurrency).await?;
+    load_env()?;
+    let provider = DeepSeek::new(api_key("TTS_API_KEY")?)?;
+    let polisher = if args.no_polish {
+        None
+    } else {
+        Some(polish::deepseek::DeepSeek::new(api_key("LLM_API_KEY")?)?)
+    };
+    output::render(
+        &args.output,
+        segments,
+        &provider,
+        polisher.as_ref(),
+        args.concurrency,
+    )
+    .await?;
     println!(
-        "Wrote {} WAV file(s) to {}.",
-        segments.len(),
+        "Wrote {section_count} WAV file(s) to {}.",
         args.output.display()
     );
     Ok(())
 }
 
-fn api_key() -> Result<String> {
+fn load_env() -> Result<()> {
     match dotenvy::from_path(".env") {
-        Ok(()) => {}
-        Err(dotenvy::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(()) => Ok(()),
+        Err(dotenvy::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => anyhow::bail!("Cannot load .env; check its permissions and syntax"),
     }
-    let key = env::var("TTS_API_KEY").context("Set TTS_API_KEY in .env or the environment")?;
+}
+
+fn api_key(name: &str) -> Result<String> {
+    let key = env::var(name).with_context(|| format!("Set {name} in .env or the environment"))?;
     let key = key.trim();
-    ensure!(!key.is_empty(), "TTS_API_KEY is empty");
+    ensure!(!key.is_empty(), "{name} is empty");
     Ok(key.to_owned())
 }
