@@ -58,9 +58,11 @@ Filenames use the form `<number>_<title>.wav`, starting at 1. The sample script 
 
 ## Synthesis
 
-The tool sends one request for each section in script order with the `stella` voice. DeepSeek automatically detects the language. Each section is limited to 10,000 billed characters and 64 KiB of JSON. The tool checks all sections before sending requests. Split text across additional `##` sections if it exceeds a limit. [DeepSeek TTS guide](https://api-docs.deepseek.com/zh-cn/guides/tts/)
+The tool sends one request per section with the `stella` voice and streams the audio to disk. Up to four requests run concurrently by default. Set `--concurrency COUNT` to change the limit, or use `--concurrency 1` to process sections sequentially. If DeepSeek returns HTTP 429, reduce concurrency to account for other requests using the same account.
 
-WAV files are staged in the output directory and published after every section has been synthesized. An API or stream failure cleans up staged files. DeepSeek may still bill for completed requests if a later section fails.
+DeepSeek automatically detects the language. Each section is limited to 10,000 billed characters and 64 KiB of JSON. The tool checks all sections before sending requests. Split text across additional `##` sections if it exceeds a limit. [DeepSeek TTS guide](https://api-docs.deepseek.com/zh-cn/guides/tts/)
+
+WAV files are staged in the output directory and published in script order after every section has been synthesized. An API or stream failure cleans up staged files. DeepSeek may still bill for completed requests if another section fails.
 
 ## Development
 

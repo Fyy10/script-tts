@@ -1,14 +1,12 @@
-use std::{
-    io::{self, Read, Write},
-    time::Duration,
-};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{
-    blocking::Client,
+    Client,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
 use serde::Serialize;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use unicode_script::{Script, UnicodeScript};
 
 use crate::script::SpeechSegment;
@@ -19,7 +17,11 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 pub trait TtsProvider {
     fn validate(&self, segment: &SpeechSegment) -> Result<()>;
-    fn synthesize_wav(&self, segment: &SpeechSegment, output: &mut dyn Write) -> Result<()>;
+    async fn synthesize_wav(
+        &self,
+        segment: &SpeechSegment,
+        output: &mut (dyn AsyncWrite + Unpin),
+    ) -> Result<()>;
 }
 
 pub struct DeepSeek {
@@ -83,7 +85,11 @@ impl TtsProvider for DeepSeek {
         Self::request_body(segment).map(|_| ())
     }
 
-    fn synthesize_wav(&self, segment: &SpeechSegment, output: &mut dyn Write) -> Result<()> {
+    async fn synthesize_wav(
+        &self,
+        segment: &SpeechSegment,
+        output: &mut (dyn AsyncWrite + Unpin),
+    ) -> Result<()> {
         let mut response = self
             .client
             .post(ENDPOINT)
@@ -91,6 +97,7 @@ impl TtsProvider for DeepSeek {
             .header(CONTENT_TYPE, "application/json")
             .body(Self::request_body(segment)?)
             .send()
+            .await
             .context("DeepSeek TTS request failed")?;
         ensure!(
             response.status().is_success(),
@@ -108,18 +115,37 @@ impl TtsProvider for DeepSeek {
         );
 
         let mut header = [0; 12];
-        response
-            .read_exact(&mut header)
-            .context("Cannot read the DeepSeek WAV header")?;
-        ensure!(
-            &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
-            "DeepSeek TTS returned an invalid WAV header"
-        );
-        output
-            .write_all(&header)
-            .context("Cannot write the WAV header")?;
-        let remaining =
-            io::copy(&mut response, output).context("Cannot copy the DeepSeek WAV stream")?;
+        let mut header_len = 0;
+        let mut remaining = 0_u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("Cannot read the DeepSeek WAV stream")?
+        {
+            let mut audio = chunk.as_ref();
+            if header_len < header.len() {
+                let copied = audio.len().min(header.len() - header_len);
+                header[header_len..header_len + copied].copy_from_slice(&audio[..copied]);
+                header_len += copied;
+                if header_len < header.len() {
+                    continue;
+                }
+                ensure!(
+                    &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
+                    "DeepSeek TTS returned an invalid WAV header"
+                );
+                output
+                    .write_all(&header)
+                    .await
+                    .context("Cannot write the WAV header")?;
+                audio = &audio[copied..];
+            }
+            output
+                .write_all(audio)
+                .await
+                .context("Cannot write the DeepSeek WAV stream")?;
+            remaining += audio.len() as u64;
+        }
         ensure!(
             remaining > 32,
             "DeepSeek TTS returned an incomplete WAV stream"

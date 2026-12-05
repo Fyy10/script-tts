@@ -1,12 +1,14 @@
 use std::{
     ffi::OsStr,
-    fs,
-    io::{self, Write},
+    fs, io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use tempfile::{NamedTempFile, TempPath};
+use tokio::{fs::File, io::AsyncWriteExt};
 
 use crate::{script::SpeechSegment, tts::TtsProvider};
 
@@ -39,10 +41,11 @@ fn ensure_only_entry(directory: &Path, allowed: Option<&OsStr>) -> Result<()> {
     Ok(())
 }
 
-pub fn render(
+pub async fn render(
     directory: &Path,
     segments: &[SpeechSegment],
     provider: &impl TtsProvider,
+    concurrency: NonZeroUsize,
 ) -> Result<()> {
     fs::create_dir_all(directory)
         .with_context(|| format!("Cannot create output directory {}", directory.display()))?;
@@ -53,25 +56,41 @@ pub fn render(
     ensure_only_entry(directory, staging.path().file_name())?;
 
     let width = segments.len().to_string().len();
-    let mut staged = Vec::with_capacity(segments.len());
-    for (index, segment) in segments.iter().enumerate() {
-        let name = wav_filename(index + 1, width, &segment.title);
-        let mut file =
-            NamedTempFile::new_in(staging.path()).context("Cannot create a temporary WAV file")?;
-        provider
-            .synthesize_wav(segment, file.as_file_mut())
-            .with_context(|| format!("Cannot synthesize section {:?}", segment.title))?;
-        file.as_file_mut()
-            .flush()
-            .context("Cannot flush a temporary WAV file")?;
-        staged.push((file.into_temp_path(), name));
-    }
+    let staging_path = staging.path();
+    let mut staged: Vec<_> = stream::iter(segments.iter().enumerate())
+        .map(|(index, segment)| async move {
+            let (file, path) = NamedTempFile::new_in(staging_path)
+                .context("Cannot create a temporary WAV file")?
+                .into_parts();
+            let mut file = File::from_std(file);
+            provider
+                .synthesize_wav(segment, &mut file)
+                .await
+                .with_context(|| format!("Cannot synthesize section {:?}", segment.title))?;
+            file.flush()
+                .await
+                .context("Cannot flush a temporary WAV file")?;
+            Ok::<_, anyhow::Error>((index, path))
+        })
+        .buffer_unordered(concurrency.get())
+        .try_collect()
+        .await?;
+    staged.sort_unstable_by_key(|(index, _)| *index);
 
     ensure_only_entry(directory, staging.path().file_name())?;
-    publish(directory, staged)
+    publish(
+        directory,
+        staged.into_iter().map(|(index, path)| {
+            let name = wav_filename(index + 1, width, &segments[index].title);
+            (path, name)
+        }),
+    )
 }
 
-fn publish(directory: &Path, staged: Vec<(TempPath, String)>) -> Result<()> {
+fn publish(
+    directory: &Path,
+    staged: impl ExactSizeIterator<Item = (TempPath, String)>,
+) -> Result<()> {
     let mut published: Vec<PathBuf> = Vec::with_capacity(staged.len());
     for (temp_path, name) in staged {
         let path = directory.join(name);
@@ -114,6 +133,15 @@ fn wav_filename(number: usize, width: usize, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, time::Duration};
+    use tokio::{io::AsyncWrite, runtime::Runtime, sync::Notify, time::timeout};
+
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
 
     struct MockProvider;
 
@@ -122,8 +150,12 @@ mod tests {
             Ok(())
         }
 
-        fn synthesize_wav(&self, segment: &SpeechSegment, output: &mut dyn Write) -> Result<()> {
-            output.write_all(segment.text.as_bytes())?;
+        async fn synthesize_wav(
+            &self,
+            segment: &SpeechSegment,
+            output: &mut (dyn AsyncWrite + Unpin),
+        ) -> Result<()> {
+            output.write_all(segment.text.as_bytes()).await?;
             ensure!(segment.title != "Fail", "Mock synthesis failed");
             Ok(())
         }
@@ -135,7 +167,14 @@ mod tests {
         let destination = parent.path().join("nested/output");
         let segments =
             crate::script::parse("## 开头\nFirst.\n## 引言\nSecond.\n## 结语\nThird.").unwrap();
-        render(&destination, &segments, &MockProvider).unwrap();
+        runtime()
+            .block_on(render(
+                &destination,
+                &segments,
+                &MockProvider,
+                NonZeroUsize::new(1).unwrap(),
+            ))
+            .unwrap();
 
         for (index, title) in ["开头", "引言", "结语"].iter().enumerate() {
             let filename = format!("{}_{title}.wav", index + 1);
@@ -153,8 +192,84 @@ mod tests {
         let destination = tempfile::tempdir().unwrap();
         let segments = crate::script::parse("## First\nText\n## Fail\nMore text").unwrap();
 
-        assert!(render(destination.path(), &segments, &MockProvider).is_err());
+        assert!(
+            runtime()
+                .block_on(render(
+                    destination.path(),
+                    &segments,
+                    &MockProvider,
+                    NonZeroUsize::new(2).unwrap(),
+                ))
+                .is_err()
+        );
         check_directory(destination.path()).unwrap();
+    }
+
+    #[test]
+    fn refills_concurrent_slots_and_preserves_script_order() {
+        #[derive(Default)]
+        struct CoordinatedProvider {
+            first_started: Notify,
+            third_started: Notify,
+            second_finished: Cell<bool>,
+        }
+
+        impl TtsProvider for CoordinatedProvider {
+            fn validate(&self, _segment: &SpeechSegment) -> Result<()> {
+                Ok(())
+            }
+
+            async fn synthesize_wav(
+                &self,
+                segment: &SpeechSegment,
+                output: &mut (dyn AsyncWrite + Unpin),
+            ) -> Result<()> {
+                match segment.title.as_str() {
+                    "First" => {
+                        self.first_started.notify_one();
+                        self.third_started.notified().await;
+                    }
+                    "Second" => {
+                        self.first_started.notified().await;
+                        output.write_all(segment.text.as_bytes()).await?;
+                        self.second_finished.set(true);
+                        return Ok(());
+                    }
+                    "Third" => {
+                        assert!(self.second_finished.get());
+                        self.third_started.notify_one();
+                    }
+                    title => panic!("Unexpected section {title:?}"),
+                }
+                output.write_all(segment.text.as_bytes()).await?;
+                Ok(())
+            }
+        }
+
+        let destination = tempfile::tempdir().unwrap();
+        let segments =
+            crate::script::parse("## First\nOne\n## Second\nTwo\n## Third\nThree").unwrap();
+        runtime().block_on(async {
+            timeout(
+                Duration::from_secs(5),
+                render(
+                    destination.path(),
+                    &segments,
+                    &CoordinatedProvider::default(),
+                    NonZeroUsize::new(2).unwrap(),
+                ),
+            )
+            .await
+            .expect("Synthesis did not refill the available slot")
+            .unwrap();
+        });
+        for (index, segment) in segments.iter().enumerate() {
+            let name = format!("{}_{}.wav", index + 1, segment.title);
+            assert_eq!(
+                fs::read_to_string(destination.path().join(name)).unwrap(),
+                segment.text,
+            );
+        }
     }
 
     #[test]

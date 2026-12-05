@@ -2,7 +2,7 @@ mod output;
 mod script;
 mod tts;
 
-use std::{env, fs, io, path::PathBuf, process::ExitCode};
+use std::{env, fs, io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -22,11 +22,20 @@ struct Args {
     /// Path to an empty or new output directory.
     #[arg(short, long, value_name = "DIRECTORY")]
     output: PathBuf,
+
+    /// Maximum number of simultaneous synthesis requests.
+    #[arg(long, default_value = "4", value_name = "COUNT")]
+    concurrency: NonZeroUsize,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match run(args) {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("Cannot initialize the async runtime")
+        .and_then(|runtime| runtime.block_on(run(args)));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error:#}");
@@ -35,7 +44,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<()> {
+async fn run(args: Args) -> Result<()> {
     let input = &args.input;
     let metadata =
         fs::metadata(input).with_context(|| format!("Cannot open input {}", input.display()))?;
@@ -55,7 +64,7 @@ fn run(args: Args) -> Result<()> {
             .validate(segment)
             .with_context(|| format!("Invalid text in section {:?}", segment.title))?;
     }
-    output::render(&args.output, &segments, &provider)?;
+    output::render(&args.output, &segments, &provider, args.concurrency).await?;
     println!(
         "Wrote {} WAV file(s) to {}.",
         segments.len(),
